@@ -12,6 +12,7 @@ const CONFIG_PATH = path.join(ROOT, 'config/config.json');
 const TARGETS_PATH = path.join(ROOT, 'data/targets.json');
 const AUDIT_PATH = path.join(ROOT, 'data/audit.log');
 const SESSIONS_PATH = path.join(ROOT, 'sessions');
+const CREDS_PATH = path.join(SESSIONS_PATH, 'creds.json');
 const config = JSON.parse(await fs.readFile(CONFIG_PATH, 'utf8'));
 const GROUP_NAME_TEMPLATE = '𖤐 𝐊𝐔𝐃𝐄𝐓𝐀 𝐁𝐘 𝐍𝐔𝐋𝐋𝐊𝟒𝐓 𝐃𝐄𝐕𝐄𝐋𝐎𝐏𝐌𝐄𝐍𝐓😹';
 
@@ -31,13 +32,14 @@ const RED = value => paint(31, value), BRIGHT_RED = value => paint(91, value), V
 let targets = [];
 let socket = null;
 let state = null;
-let saveCreds = null;
 let connection = 'OFFLINE';
 let pairingNumber = null;
 let reconnectTimer = null;
 let shuttingDown = false;
 let operationBusy = false;
 let pairingWaiter = null;
+let pairingCodeTimer = null;
+let waVersion = null;
 const baileysLogger = pino({ level: 'silent' });
 const OPERATION_NAMES = {
   1: 'GROUP ADMIN AUDIT',
@@ -72,17 +74,33 @@ const isGroupId = jid => /^\d+-\d+@g\.us$/.test(String(jid || ''));
 const isAdmin = participant => participant?.admin === 'admin' || participant?.admin === 'superadmin';
 const groupMessage = message => message?.key?.remoteJid?.endsWith('@g.us') === true;
 const senderOf = message => message?.key?.participant || message?.key?.remoteJid || '';
-const textOf = message => { const body = message?.message?.ephemeralMessage?.message || message?.message?.viewOnceMessage?.message || message?.message || {}; return body.conversation || body.extendedTextMessage?.text || body.imageMessage?.caption || ''; };
+const textOf = message => { const body = message?.message?.ephemeralMessage?.message || message?.message?.viewOnceMessage?.message || message?.message?.viewOnceMessageV2?.message || message?.message?.documentWithCaptionMessage?.message || message?.message || {}; return body.conversation || body.extendedTextMessage?.text || body.imageMessage?.caption || body.documentMessage?.caption || ''; };
 const botNumber = () => numberOf(socket?.user?.id);
 const idsOf = participant => [participant?.id, participant?.lid, participant?.phoneNumber, participant?.jid].filter(Boolean).map(numberOf);
 const findBot = metadata => { const mine = [socket?.user?.id, socket?.user?.lid].filter(Boolean).map(numberOf); return metadata.participants.find(participant => idsOf(participant).some(id => mine.includes(id))); };
 const findSender = (metadata, message) => { const senders = [message?.key?.participant, message?.key?.participantAlt, message?.participant].filter(Boolean).map(numberOf); return metadata.participants.find(participant => idsOf(participant).some(id => senders.includes(id))); };
 
-function waitForConnection(timeoutMs = 120000) {
+function waitForConnection(timeoutMs = 180000) {
   return new Promise(resolve => {
     const timer = setTimeout(() => { pairingWaiter = null; resolve('TIMEOUT'); }, timeoutMs);
     pairingWaiter = result => { clearTimeout(timer); pairingWaiter = null; resolve(result); };
   });
+}
+
+// A half-finished pairing leaves creds.json with `me` set but `registered: false`.
+// Baileys then builds a LOGIN node instead of a REGISTRATION node, WhatsApp answers
+// 405, and every retry fails the same way. Reset those leftovers before pairing.
+async function resetStaleRegistration() {
+  let creds;
+  try { creds = JSON.parse(await fs.readFile(CREDS_PATH, 'utf8')); } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+  if (creds.registered) return false;
+  const stale = ['me', 'pairingCode', 'account', 'signalIdentities', 'platform', 'routingInfo'].filter(key => creds[key] !== undefined);
+  if (!stale.length) return false;
+  for (const key of stale) delete creds[key];
+  await fs.writeFile(CREDS_PATH, JSON.stringify(creds), { mode: 0o600 });
+  await fs.chmod(CREDS_PATH, 0o600).catch(() => {});
+  log('WARN', `Removed stale pairing state from creds.json (${stale.join(', ')}).`);
+  return true;
 }
 
 async function atomicWrite(file, value) {
@@ -129,7 +147,7 @@ function showMenu() {
   console.log(VIOLET('║ [0] EXIT                         ║'));
   console.log(VIOLET('╚══════════════════════════════════╝'));
 }
-async function ask(rl, prompt) { return (await rl.question(prompt)).trim(); }
+async function ask(rl, prompt) { try { return (await rl.question(prompt)).trim(); } catch { return ''; } }
 async function confirm(rl, description) { console.log(`\n${YELLOW(description)}`); while (true) { const answer = (await ask(rl, `${BRIGHT_RED('CONFIRM')} ${GRAY('(y/n)')}: `)).toLowerCase(); if (answer === 'y') return true; if (answer === 'n') return false; console.log(YELLOW('Answer only y or n.')); } }
 async function confirmForOperation(rl, description, autoConfirm = false) { if (autoConfirm) return true; return confirm(rl, description); }
 async function chooseTarget(rl) { if (!targets.length) { console.log(YELLOW('No registered targets yet.')); return null; } targets.forEach((target, index) => console.log(`${CYAN(`[${index + 1}]`)} ${target.name} ${GRAY(`(${target.id})`)}`)); const choice = Number(await ask(rl, 'TARGET> ')); if (!Number.isInteger(choice) || choice < 1 || choice > targets.length) { console.log(RED('Invalid target.')); return null; } return targets[choice - 1]; }
@@ -138,7 +156,7 @@ async function processCommand(message) {
   if (!socket || !groupMessage(message)) return;
   const text = textOf(message).trim();
   if (!text.startsWith(config.commandPrefix)) return;
-  const command = text.slice(config.commandPrefix.length).toLowerCase();
+  const command = text.slice(config.commandPrefix.length).trim().toLowerCase();
   if (!['add target', 'remove target', 'list targets', 'target info'].includes(command)) return;
   const id = message.key.remoteJid;
   let metadata;
@@ -163,16 +181,38 @@ async function processCommand(message) {
   return socket.sendMessage(id, { text: 'Target removed.' });
 }
 
+async function resolveVersion() {
+  if (waVersion) return waVersion;
+  try {
+    const { version, isLatest } = await fetchLatestBaileysVersion();
+    waVersion = version;
+    log('INFO', `WhatsApp Web version ${version.join('.')}${isLatest ? '' : ' (library default may be outdated)'}`);
+  } catch (error) {
+    log('WARN', `Could not fetch the latest WhatsApp Web version (${error.message}); using the library default.`);
+    waVersion = undefined;
+  }
+  return waVersion;
+}
+
+function abortConnection() {
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  if (pairingCodeTimer) { clearTimeout(pairingCodeTimer); pairingCodeTimer = null; }
+  if (socket) { try { socket.ev.removeAllListeners(); socket.end(undefined); } catch {} socket = null; }
+  connection = 'OFFLINE';
+}
+
 async function startConnection(phone) {
   if (connection === 'ONLINE' || connection === 'CONNECTING') { console.log(YELLOW('Connection is already running.')); return; }
   pairingNumber = phone;
-  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-  if (socket) { try { socket.ev.removeAllListeners(); socket.end(undefined); } catch {} socket = null; }
+  abortConnection();
   connection = 'CONNECTING';
 
+  await resetStaleRegistration();
+  const version = await resolveVersion();
   const auth = await useMultiFileAuthState(SESSIONS_PATH);
-  state = auth.state; saveCreds = auth.saveCreds;
+  state = auth.state;
   const sock = makeWASocket({
+    ...(version ? { version } : {}),
     auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, baileysLogger) },
     logger: baileysLogger,
     browser: Browsers.ubuntu('Chrome'),
@@ -182,39 +222,45 @@ async function startConnection(phone) {
   socket = sock;
 
   let codeRequested = false;
+  let codeShown = false;
   const requestCode = async () => {
-    if (codeRequested || !phone || sock.authState.creds.registered) return;
+    if (sock !== socket || codeRequested || !phone || sock.authState.creds.registered) return;
     codeRequested = true;
+    try { await sock.waitForSocketOpen(); } catch (error) { codeRequested = false; log('WARN', `Socket not ready for pairing: ${error.message}`); return; }
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
-        await sleep(attempt === 1 ? 500 : 2000);
+        if (attempt > 1) await sleep(2000);
         const raw = await sock.requestPairingCode(phone);
         const code = raw.match(/.{1,4}/g)?.join('-') || raw;
         console.log(`\n${GREEN('PAIRING CODE:')} ${BOLD(code)}`);
         console.log(CYAN('Enter it immediately in WhatsApp:'));
         console.log(GRAY('Settings → Linked Devices → Link a Device → Link with phone number instead\n'));
         await audit('pairing code generated');
+        codeShown = true;
         return;
       } catch (error) {
         log('WARN', `Pairing code failed (attempt ${attempt}/3): ${error.message}`);
+        if (sock !== socket) return;
       }
     }
+    codeRequested = false;
     connection = 'PAIRING_FAILED';
-    log('ERROR', 'Pairing code failed three times. Delete the sessions/ folder and try again.');
+    log('ERROR', 'Pairing code failed three times. Check the number and your connection, then choose menu 7 again.');
     pairingWaiter?.('FAILED');
   };
 
-  sock.ev.on('creds.update', saveCreds);
+  sock.ev.on('creds.update', auth.saveCreds);
   sock.ev.on('messages.upsert', async ({ messages }) => {
     for (const message of messages) { try { await processCommand(message); } catch (error) { log('ERROR', `Command failed: ${error.message}`); } }
   });
   sock.ev.on('connection.update', async ({ connection: status, qr, lastDisconnect }) => {
     if (sock !== socket) return;
     if (status === 'connecting') log('INFO', 'Connection connecting');
-    if (qr) requestCode();
+    if (qr && !sock.authState.creds.registered) requestCode();
     if (status === 'open') {
       connection = 'ONLINE';
-      log('INFO', 'Connection open — pairing completed.');
+      if (pairingCodeTimer) { clearTimeout(pairingCodeTimer); pairingCodeTimer = null; }
+      log('INFO', codeShown ? 'Connection open — pairing completed.' : 'Connection open — session restored.');
       console.log(GREEN('\n[ ONLINE ] WhatsApp connected successfully.\n'));
       pairingWaiter?.('ONLINE');
     }
@@ -230,7 +276,15 @@ async function startConnection(phone) {
         return;
       }
       const restartRequired = statusCode === DisconnectReason.restartRequired;
-      if (!sock.authState.creds.registered && !restartRequired) {
+      if (restartRequired && sock.authState.creds.registered) {
+        console.log(YELLOW('Pairing accepted — restarting the connection...'));
+        if (!reconnectTimer) reconnectTimer = setTimeout(() => { reconnectTimer = null; startConnection(pairingNumber).catch(error => log('ERROR', error.message)); }, 1000);
+        return;
+      }
+      if (!sock.authState.creds.registered) {
+        // Do not reconnect with half-written pairing credentials; that makes WhatsApp
+        // reject the next attempt with 405 until the state is cleaned up.
+        await resetStaleRegistration().catch(() => {});
         console.log(RED('Pairing failed or the code expired. Automatic reconnect is disabled so the code does not change. Choose menu 7 again.'));
         pairingWaiter?.('FAILED');
         return;
@@ -243,7 +297,9 @@ async function startConnection(phone) {
   });
 
   // Fallback in case the qr event is delayed
-  if (phone && !sock.authState.creds.registered) setTimeout(requestCode, 3000);
+  if (phone && !sock.authState.creds.registered) {
+    pairingCodeTimer = setTimeout(() => { pairingCodeTimer = null; requestCode(); }, 3000);
+  }
 }
 
 async function runOperation(rl, choice, target, autoConfirm = false) {
@@ -263,7 +319,7 @@ async function runOperation(rl, choice, target, autoConfirm = false) {
     console.log(list);
     await notifyGroup(target.id, `Total member: ${metadata.participants.length}`);
   }
-  if (choice === 3) { const nextName = GROUP_NAME_TEMPLATE; if (await confirmForOperation(rl, `SWITCH GROUP NAME\nCurrent: ${metadata.subject}\nProposed: ${nextName}`, autoConfirm)) { await socket.groupUpdateSubject(target.id, nextName); await audit('group renamed', { id: target.id }); console.log(GREEN('Rename successful.')); await notifyGroup(target.id, `Group name changed to: ${nextName}`); } }
+  if (choice === 3) { const nextName = GROUP_NAME_TEMPLATE; if (await confirmForOperation(rl, `SWITCH GROUP NAME\nCurrent: ${metadata.subject}\nProposed: ${nextName}`, autoConfirm)) { await socket.groupUpdateSubject(target.id, nextName); invalidateCache(target.id); if (targets.find(item => item.id === target.id)) { target.name = nextName; await atomicWrite(TARGETS_PATH, targets); } await audit('group renamed', { id: target.id }); console.log(GREEN('Rename successful.')); await notifyGroup(target.id, `Group name changed to: ${nextName}`); } }
   if (choice === 4) { const current = metadata.announce ? 'admins only' : 'all participants'; const next = metadata.announce ? 'all participants' : 'admins only'; if (await confirmForOperation(rl, `GROUP SETTING\nCurrent: ${current}\nRequested: ${next}`, autoConfirm)) { await socket.groupSettingUpdate(target.id, next === 'admins only' ? 'announcement' : 'not_announcement'); await audit('group setting changed', { id: target.id, next }); invalidateCache(target.id); console.log(GREEN('Group setting changed successfully.')); await notifyGroup(target.id, next === 'admins only' ? '🔒' : '🔓'); } }
   if (choice === 13) {
     const rawMsg = await rl.question(`${CYAN('Message to send: ')}`);
@@ -305,7 +361,7 @@ async function runOperation(rl, choice, target, autoConfirm = false) {
       try {
         const { Jimp } = await import('jimp');
         const img = await Jimp.read(buffer);
-        img.resize({ w: 640, h: 640 });
+        img.cover({ w: 640, h: 640 });
         buffer = await img.getBuffer('image/jpeg');
         log('INFO', 'Image processed with jimp.');
       } catch (jimpErr) {
@@ -364,17 +420,25 @@ async function runOperation(rl, choice, target, autoConfirm = false) {
       const ids = toDemote.map(p => p.id);
       const BATCH = 5;
       let done = 0;
+      const failed = [];
       for (let i = 0; i < ids.length; i += BATCH) {
         const slice = ids.slice(i, i + BATCH);
-        await socket.groupParticipantsUpdate(target.id, slice, 'demote');
-        done += slice.length;
-        console.log(CYAN(`Demoted ${done}/${ids.length}...`));
+        const results = await socket.groupParticipantsUpdate(target.id, slice, 'demote');
+        for (const result of results || []) {
+          if (String(result.status) === '200') done++;
+          else failed.push({ id: result.jid, status: result.status });
+        }
+        console.log(CYAN(`Processed ${Math.min(i + BATCH, ids.length)}/${ids.length}...`));
         if (i + BATCH < ids.length) await sleep(300);
       }
       invalidateCache(target.id);
-      await audit('demote all admins', { id: target.id, count: ids.length });
-      console.log(GREEN(`${ids.length} admins successfully demoted.`));
-      await notifyGroup(target.id, `${ids.length} admins demoted.`);
+      await audit('demote all admins', { id: target.id, requested: ids.length, demoted: done, failed });
+      if (failed.length) {
+        console.log(YELLOW(`${done}/${ids.length} admins demoted. Failed: ${failed.map(item => `${item.id} (${item.status})`).join(', ')}`));
+      } else {
+        console.log(GREEN(`${done} admins successfully demoted.`));
+      }
+      await notifyGroup(target.id, `${done}/${ids.length} admins demoted.`);
     }
   }
 }
@@ -383,7 +447,7 @@ function showCredits() { console.log(`\n${RED('╔══════════
 await fs.mkdir(path.dirname(TARGETS_PATH), { recursive: true });
 targets = await loadTargets();
 const rl = readline.createInterface({ input, output });
-const shutdown = () => { shuttingDown = true; if (reconnectTimer) clearTimeout(reconnectTimer); try { socket?.end?.(undefined); } catch {} rl.close(); };
+const shutdown = () => { shuttingDown = true; if (reconnectTimer) clearTimeout(reconnectTimer); if (pairingCodeTimer) clearTimeout(pairingCodeTimer); try { socket?.end?.(undefined); } catch {} try { rl.close(); } catch {} };
 process.on('SIGINT', () => { shutdown(); process.exit(0); });
 
 try {
@@ -398,7 +462,7 @@ try {
       if (!/^\d{8,15}$/.test(phone)) { console.log(RED('Invalid number. Use digits with a country code.')); await ask(rl, 'Press Enter...'); continue; }
       await startConnection(phone);
       if (connection === 'CONNECTING') {
-        console.log(YELLOW('Waiting for pairing... (up to 2 minutes; do not press anything)'));
+        console.log(YELLOW('Waiting for pairing... (up to 3 minutes; do not press anything)'));
         const result = await waitForConnection();
         console.log(result === 'ONLINE' ? GREEN('Terhubung!') : YELLOW(`Hasil: ${result}`));
       }

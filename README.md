@@ -47,6 +47,8 @@ Settings → Linked Devices → Link a Device → Link with phone number instead
 
 Enter the displayed code. The application considers authentication complete only after it receives the `open` connection event.
 
+A failed or interrupted pairing leaves partial credentials behind. The application now detects that state and clears it automatically before requesting a new code, so choose menu `7` again instead of manually deleting files.
+
 If a previous session is broken, stop the application and remove only the local session files:
 
 ```bash
